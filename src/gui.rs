@@ -307,7 +307,19 @@ struct App {
     group: Unit, // the Apps list shows this head unit's apps
     seen_unit: Option<Unit>, // the head unit the last Check found: the list follows it once
     unlock_then: Option<&'static AppEntry>, // Install on an NBT with SSH closed: open it with the stick, then this app
+    cluster_pick: &'static str, // Cluster & HUD row: the choice in its list (auto, 6wa, 6wb, hud-6wa, f15-hud, off)
+    cluster_job: Option<&'static str>, // the next "cluster" job: that choice, or "show"
 }
+
+/// the Cluster & HUD row's choices: the --mode value and its words (the CarPlay package's option files, docs/CLUSTER-GUIDANCE.md)
+const CLUSTER_CHOICES: [(&str, &str); 6] = [
+    ("auto", "Automatic"),
+    ("6wa", "6WA cluster"),
+    ("6wb", "6WB cluster"),
+    ("hud-6wa", "6WA + HUD (F10 / F31)"),
+    ("f15-hud", "F15 / F11 HUD"),
+    ("off", "Off"),
+];
 
 /// Install on a closed NBT, one flow: the stick's SSH (port 31) seen -> Make SSH permanent -> Install (also when the
 /// permanent step could not be stored: Install works on port 31). SSH already on port 22 -> Install at once.
@@ -386,6 +398,7 @@ impl App {
         self.confirm = None;
         let app_for = self.app_for.take(); // one job only: a later Check or Reboot is for any head unit
         let app_id = self.app_id.take();
+        let cluster_job = self.cluster_job.take(); // one job only too
         let (en_carplay, evo_aa) = (std::mem::take(&mut self.en_carplay), std::mem::take(&mut self.evo_aa)); // one job only too
         let radxa = action.starts_with("radxa");
         let remote = remote_target(&self.remote_addr, &self.remote_code);
@@ -430,6 +443,9 @@ impl App {
         }
         if let Some(a) = app_id.filter(|_| matches!(action, "install" | "uninstall")) {
             cmd.args(["--app", a]);
+        }
+        if action == "cluster" {
+            cmd.args(["--mode", cluster_job.unwrap_or("show")]);
         }
         if action == "ssh-stick" {
             cmd.arg("--format"); // the app makes the stick ready (erases it, FAT32); the button asked twice first
@@ -830,6 +846,33 @@ impl App {
                 Btn::InStore => {
                     ui.label(RichText::new("in the Store").weak().size(12.0));
                 }
+                Btn::Cluster => {
+                    // right to left: Show, Apply, then the list
+                    if ui.add(egui::Button::new("Show").min_size(egui::vec2(70.0, 26.0))).on_hover_text("Read the setting and the cluster log of this start. Changes nothing.").clicked() {
+                        self.cluster_job = Some("show");
+                        self.start("cluster", ctx);
+                    }
+                    let key = "cluster-apply"; // a change restarts the head unit: asked twice
+                    let armed = self.confirm == Some(key);
+                    let mut b = Self::blue(if armed { "Sure?" } else { "Apply" }, 84.0);
+                    if armed {
+                        b = b.fill(RED.gamma_multiply(0.6));
+                    }
+                    if ui.add(b).clicked() {
+                        if armed {
+                            self.cluster_job = Some(self.cluster_pick);
+                            self.start("cluster", ctx);
+                        } else {
+                            self.confirm = Some(key);
+                        }
+                    }
+                    let shown = CLUSTER_CHOICES.iter().find(|c| c.0 == self.cluster_pick).map_or("Automatic", |c| c.1);
+                    egui::ComboBox::from_id_salt("cluster-pick").selected_text(shown).width(170.0).show_ui(ui, |ui| {
+                        for (m, label) in CLUSTER_CHOICES {
+                            ui.selectable_value(&mut self.cluster_pick, m, label);
+                        }
+                    });
+                }
                 Btn::Open(action, label) => {
                     // its author's installer, on this laptop: it connects, installs and removes by itself
                     if ui.add(Self::blue(label, 186.0)).clicked() {
@@ -1219,6 +1262,9 @@ impl eframe::App for App {
                         "knob-fix" if log.contains("fix added") => "Controller fix added. The head unit is restarting: then try the iDrive controller in CarPlay.",
                         "knob-unfix" if log.contains("fix removed") => "Controller fix removed. The head unit is restarting.",
                         "knob-fix" | "knob-unfix" => "Nothing was changed: the reason is in the details below.",
+                        "cluster" if log.contains("Cluster & HUD set") => "Cluster & HUD set. The head unit is restarting: then start a route in Apple Maps or Google Maps.",
+                        "cluster" if log.contains("Already set") => "Already set: nothing changed, no restart needed.",
+                        "cluster" => "The Cluster & HUD setting and the cluster log are in the details below.",
                         "ssh-open" => "SSH set for good. Install CarPlay now; later let the car sleep: SSH then answers on port 22.",
                         _ => "Done.",
                     };
@@ -1299,7 +1345,7 @@ pub fn run(exe_dir: PathBuf) {
     let app = App { password: Some(saved_password(&exe_dir)).filter(|p| !p.is_empty()).unwrap_or_else(|| crate::DEFAULT_PASSWORD.to_string()), remember: true, host_key: std::env::var("NBT_HOST_KEY").unwrap_or_default(), radxa_key: std::env::var("NBT_RADXA_HOST_KEY").unwrap_or_default(), exe_dir, confirm: None, close_warned: false, s: s.clone(), auto: None, tab: 0, wifi: String::new(), wifi_pw: String::new(), remote_addr: String::new(), remote_code: String::new(),
         shot: crate::test_hook("NBT_GUI_SHOT").map(|p| (PathBuf::from(p), crate::test_hook("NBT_GUI_SHOT_REMOTE").is_some(), std::time::Instant::now())), shot_sent: false,
         en_carplay: crate::test_hook("NBT_GUI_CARPLAY").is_some(), evo_aa: crate::test_hook("NBT_GUI_EVOAA").is_some(), unlock_file: String::new(), cic_cert: String::new(), cic_pkey: String::new(), cic_rhd: false, cic_carplay: true, app_for: None, app_id: None, group: crate::test_hook("NBT_GUI_GROUP").and_then(|g| g.parse::<usize>().ok()).and_then(|g| Unit::ALL.get(g).copied()).unwrap_or(Unit::Nbt), seen_unit: None,
-        unlock_then: crate::test_hook("NBT_GUI_UNLOCK").map(|_| &APPS[0]) };
+        unlock_then: crate::test_hook("NBT_GUI_UNLOCK").map(|_| &APPS[0]), cluster_pick: "auto", cluster_job: None };
     let mut app = app;
     app.auto = match crate::test_hook("NBT_GUI_TEST").as_deref() {
         Some("install") => Some("install"),
@@ -1371,6 +1417,7 @@ enum Btn {
     Pair((&'static str, &'static str), (&'static str, &'static str)), // two jobs: (action, label), the second asked twice
     Open(&'static str, &'static str),                            // its author's installer on this laptop: (action, label)
     InStore,                                                     // iDrive 7 / 8: picked in the mgu Store on the car
+    Cluster,                                                     // NBT: the Cluster & HUD choice list, Apply (asked twice) and Show
 }
 
 /// one add-on in the Apps list: its author's official release, installed unchanged (pinned and checked by the job)
@@ -1404,7 +1451,7 @@ impl AppEntry {
 const IDRIVE7_APPS: &str = "https://github.com/cauliflowermossgrape/idrive7-apps";
 const MGU_STORE: &str = "https://github.com/robertnisipeanu/mgu-store";
 
-static APPS: [AppEntry; 21] = [
+static APPS: [AppEntry; 22] = [
     app!("app-nbt", Nbt, "CarPlay + Android Auto", "JayJay3071, valinet, nanaisu (nbt-android-auto)", UPSTREAM,
         "Wired Apple CarPlay and Android Auto on the NBT screen, with the iDrive knob and the steering-wheel buttons.",
         "Needs REMOTE_HMI and TERMINAL_UI on in HU_NBT coding (E-Sys). After Install the NBT restarts: keep the ignition on \
@@ -1415,6 +1462,13 @@ static APPS: [AppEntry; 21] = [
         "Fix adds one setting line for the controller and restarts the NBT: then try the controller in CarPlay. \
         Undo takes the line out again and restarts.",
         btn: Btn::Pair(("knob-fix", "Fix"), ("knob-unfix", "Undo"))),
+    app!("app-nbt-cluster", Nbt, "Cluster & HUD arrows", "JayJay3071, valinet (nbt-android-auto)", "https://github.com/JayJay3071/nbt-android-auto/blob/main/docs/CLUSTER-GUIDANCE.md",
+        "Turn arrows from Apple Maps / Google Maps in the instrument cluster and the head-up display. Pick your car, Apply.",
+        "Automatic asks the cluster at every start (6WA or 6WB). 6WA + HUD draws the arrow into the head-up display too \
+        (F10 / F31; iDrive's HUD navigation setting on = HUD, off = cluster). F15 / F11 HUD uses that car's HUD layout \
+        (early: tried on one F15). Off: no arrows. Apply sets one of the CarPlay package's own option files and restarts \
+        the NBT; Show reads the setting and the cluster log, changing nothing. Waze sends no turns.",
+        new: true, btn: Btn::Cluster),
     app!("app-evo-ssh", Evo, "Turn SSH on (once per car)", "Xayanix (nbt-evo-ssh-unlocker)", "https://github.com/Xayanix/nbt-evo-ssh-unlocker",
         "Its author's tool turns root SSH on over the ENET cable. NBT EVO software 007.xxx only: the app checks that first.",
         "The app first reads the head unit's software version (read only): anything but 007.xxx is refused, because the \

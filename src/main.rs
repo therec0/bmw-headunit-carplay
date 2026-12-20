@@ -7,7 +7,7 @@
 //! together, no full read-back), batched chmod/mv/mkdir, one preflight call, unchanged files never re-sent.
 //!
 //! Double-click: asks the root password, installs into the free slot (resumes by itself if the link drops), offers a
-//! reboot. CLI: NBT-CarPlay [install|check|logs|reboot|uninstall|ssh-stick|ssh-open|cic-stick|cic-remove|cic-result|id6-installer|mgu-first-install|mgu-uninstall|mgu-status|mgu-ssh|evo-ssh|knob-fix|knob-unfix|radxa-sd|radxa-setup|radxa-check] [--host IP] [--port 22] [--user root] [--password PW]
+//! reboot. CLI: NBT-CarPlay [install|check|logs|reboot|uninstall|ssh-stick|ssh-open|cic-stick|cic-remove|cic-result|id6-installer|mgu-first-install|mgu-uninstall|mgu-status|mgu-ssh|evo-ssh|knob-fix|knob-unfix|cluster|radxa-sd|radxa-setup|radxa-check] [--host IP] [--port 22] [--user root] [--password PW]
 //!      [--slot a|b] [--force] [--payload DIR] [--gateway IP] [--carplay (EntryNav2: Apple CarPlay, not Android Auto)]
 #![windows_subsystem = "windows"]
 mod cic;
@@ -936,6 +936,94 @@ fn knob_fix(nbt: &Nbt, undo: bool) -> R<bool> {
     Ok(true)
 }
 
+/// Turn-by-turn arrows in the instrument cluster and the head-up display: the CarPlay package's own option files in RT_DIR
+/// (upstream docs/CLUSTER-GUIDANCE.md, read by the slots' boot.sh at every start). One choice at a time: the other files go.
+const CLUSTER_FILES: [&str; 5] = ["cluster-6wa", "cluster-6wb", "hud-6wa", "cluster-f15-hud", "cluster-off"];
+
+/// the option files a choice wants (none: automatic)
+pub(crate) fn cluster_wanted(mode: &str) -> Option<&'static [&'static str]> {
+    Some(match mode {
+        "auto" => &[],
+        "6wa" => &["cluster-6wa"],
+        "6wb" => &["cluster-6wb"],
+        "hud-6wa" => &["hud-6wa"],
+        "f15-hud" => &["cluster-f15-hud"],
+        "off" => &["cluster-off"],
+        _ => return None,
+    })
+}
+
+/// what the files on the head unit mean, in words (the boot script's order: cluster-f15-hud wins over hud-6wa)
+fn cluster_describe(present: &[&str]) -> &'static str {
+    let has = |f: &str| present.contains(&f);
+    if has("cluster-off") {
+        "Off (no arrows in the cluster or the HUD)"
+    } else if has("cluster-f15-hud") {
+        "F15 / F11 head-up display"
+    } else if has("hud-6wa") {
+        "6WA cluster + head-up display (F10 / F31)"
+    } else if has("cluster-6wb") {
+        "6WB cluster"
+    } else if has("cluster-6wa") {
+        "6WA cluster"
+    } else {
+        "Automatic (the cluster type is asked at every start)"
+    }
+}
+
+/// true = the setting changed (restart needed). `show` only reads: the setting and the cluster log of this start.
+fn cluster_mode(nbt: &Nbt, mode: &str) -> R<bool> {
+    let installed = nbt.read(&format!("ls {} {} 2>/dev/null", q(&format!("{RT_DIR}/slot-a/boot.sh"))?, q(&format!("{RT_DIR}/slot-b/boot.sh"))?))?;
+    if !installed.contains("boot.sh") {
+        return Err("CarPlay is not installed on this head unit (no start file in slot A or B). Click Install first. Nothing was changed.".into());
+    }
+    let listing = nbt.listing(RT_DIR)?;
+    let present: Vec<&str> = CLUSTER_FILES.iter().copied().filter(|f| listing.iter().any(|n| n == f)).collect();
+    println!("Cluster & HUD now: {}", cluster_describe(&present));
+    if mode == "show" {
+        let log = nbt.read(&format!("cat {} 2>/dev/null", qr("/fs/ram3/nbt-cluster.log")?))?;
+        let lines: Vec<&str> = log.lines().filter(|l| !l.trim().is_empty()).collect();
+        if lines.is_empty() {
+            println!("Cluster log of this start: empty (CarPlay's cluster part has not started yet, or Off is set).");
+        } else {
+            println!("Cluster log of this start (/fs/ram3/nbt-cluster.log, last lines):");
+            for l in lines.iter().skip(lines.len().saturating_sub(15)) {
+                println!("  {l}");
+            }
+        }
+        return Ok(false);
+    }
+    let wanted = cluster_wanted(mode).ok_or("Unknown choice: use auto, 6wa, 6wb, hud-6wa, f15-hud, off or show")?;
+    let mut same = present.clone();
+    same.sort();
+    let mut want: Vec<&str> = wanted.to_vec();
+    want.sort();
+    if same == want {
+        println!("Already set: nothing changed, no restart needed.");
+        return Ok(false);
+    }
+    let mut parts = Vec::new();
+    let gone: Vec<String> = CLUSTER_FILES.iter().filter(|f| !wanted.contains(f)).map(|f| q(&format!("{RT_DIR}/{f}"))).collect::<R<_>>()?;
+    parts.push(format!("rm -f {}", gone.join(" ")));
+    for f in wanted {
+        // touch keeps a hud-6wa that already holds its size line
+        parts.push(format!("touch {}", q(&format!("{RT_DIR}/{f}"))?));
+    }
+    nbt.run(&parts.join(" && "), b"", true)?;
+    let after = nbt.listing(RT_DIR)?;
+    let now: Vec<&str> = CLUSTER_FILES.iter().copied().filter(|f| after.iter().any(|n| n == f)).collect();
+    let mut check = now.clone();
+    check.sort();
+    if check != want {
+        return Err("Read-back mismatch: the cluster setting did not stick. Click Reboot head unit, wait until iDrive has started, then try again.".into());
+    }
+    println!("Cluster & HUD set: {}. The head unit restarts now.", cluster_describe(&now));
+    if mode == "f15-hud" || mode == "hud-6wa" {
+        println!("Then: iDrive > head-up display on, with navigation ticked; start a route in Apple Maps or Google Maps (Waze sends no turns).");
+    }
+    Ok(true)
+}
+
 fn check(nbt: &Nbt) -> R<()> {
     let warnings = preflight(nbt, false)?;
     let (running, selected) = slot_state(nbt)?;
@@ -1320,6 +1408,7 @@ pub(crate) struct Opts {
     pub(crate) rhd: bool, // cic-stick --carplay: a right-hand-drive car (CPLSET/drive.txt = 1)
     pub(crate) for_unit: Option<String>, // install / uninstall from the Apps list: nbt, evo or entrynav2 only
     pub(crate) app: Option<String>, // install / uninstall of one more app (extras.rs): hudplus, boostdeck, shiftdeck, engine-codes
+    pub(crate) cluster: Option<String>, // cluster: auto, 6wa, 6wb, hud-6wa, f15-hud, off or show (turn arrows in the cluster / HUD)
 }
 
 fn parse(args: Vec<String>, exe_dir: PathBuf) -> R<Opts> {
@@ -1327,19 +1416,23 @@ fn parse(args: Vec<String>, exe_dir: PathBuf) -> R<Opts> {
         host_key: std::env::var("NBT_HOST_KEY").unwrap_or_default(),
         port_given: false, host_given: false, exe_dir: exe_dir.clone(), action: "install".into(), host: DEFAULT_HOST.into(),
         port: 22, user: "root".into(), password: std::env::var("NBT_PASSWORD").ok(), slot: None, force: false,
-        payload: exe_dir.join("payload"), gateway: None, yes: false, wifi: None, carplay: false, android_auto: false, file: None, drive: None, format: false, cert: None, cert_key: None, rhd: false, for_unit: None, app: None,
+        payload: exe_dir.join("payload"), gateway: None, yes: false, wifi: None, carplay: false, android_auto: false, file: None, drive: None, format: false, cert: None, cert_key: None, rhd: false, for_unit: None, app: None, cluster: None,
     };
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         let mut val = |name: &str| it.next().ok_or(format!("{name} needs a value"));
         match a.as_str() {
-            "install" | "uninstall" | "reboot" | "check" | "logs" | "radxa-sd" | "radxa-setup" | "radxa-check" | "ssh-stick" | "ssh-open" | "prefetch" | "cic-stick" | "cic-remove" | "cic-result" | "knob-fix" | "knob-unfix" | "id6-installer" | "mgu-first-install" | "mgu-uninstall" | "mgu-status" | "mgu-ssh" | "evo-ssh" => o.action = a,
+            "install" | "uninstall" | "reboot" | "check" | "logs" | "radxa-sd" | "radxa-setup" | "radxa-check" | "ssh-stick" | "ssh-open" | "prefetch" | "cic-stick" | "cic-remove" | "cic-result" | "knob-fix" | "knob-unfix" | "cluster" | "id6-installer" | "mgu-first-install" | "mgu-uninstall" | "mgu-status" | "mgu-ssh" | "evo-ssh" => o.action = a,
             "--file" => o.file = Some(PathBuf::from(val("--file")?)),
             "--drive" => o.drive = Some(val("--drive")?),
             "--format" => o.format = true,
             "--cert" => o.cert = Some(PathBuf::from(val("--cert")?)),
             "--key" => o.cert_key = Some(PathBuf::from(val("--key")?)),
             "--rhd" => o.rhd = true,
+            "--mode" => o.cluster = Some(match val("--mode")?.to_lowercase().as_str() {
+                m @ ("auto" | "6wa" | "6wb" | "hud-6wa" | "f15-hud" | "off" | "show") => m.to_string(),
+                _ => return Err("--mode must be auto, 6wa, 6wb, hud-6wa, f15-hud, off or show".into()),
+            }),
             "--app" => o.app = Some(match val("--app")?.to_lowercase().as_str() {
                 a @ ("hudplus" | "boostdeck" | "shiftdeck" | "engine-codes") => a.to_string(),
                 _ => return Err("--app must be hudplus, boostdeck, shiftdeck or engine-codes".into()),
@@ -2074,6 +2167,9 @@ fn run(o: &Opts) -> R<()> {
         if o.action.starts_with("knob-") {
             return Err("The iDrive controller fix is for the NBT (iDrive 4) CarPlay only. Nothing was sent.".into());
         }
+        if o.action == "cluster" {
+            return Err("The Cluster & HUD setting is for the NBT (iDrive 4) CarPlay only. Nothing was sent.".into());
+        }
         Ok(())
     };
     if entrynav2::detect(&first)? {
@@ -2186,6 +2282,17 @@ fn run(o: &Opts) -> R<()> {
             Ok(())
         }
         "check" => check(&conn()?),
+        "cluster" => {
+            let mode = o.cluster.clone().unwrap_or_else(|| "show".into());
+            let nbt = conn()?;
+            if cluster_mode(&nbt, &mode)? {
+                if let Err(e) = reboot_now(&nbt) {
+                    println!("\nDone. Only the automatic restart did not work ({e}).");
+                    println!("Restart it yourself: hold the volume knob until iDrive goes off and starts again (about 30 s).");
+                }
+            }
+            Ok(())
+        }
         "knob-fix" | "knob-unfix" => {
             let nbt = conn()?;
             if knob_fix(&nbt, o.action == "knob-unfix")? {
@@ -2295,7 +2402,7 @@ fn main() {
     }
     let code = match parse(args, exe_dir) {
         Err(e) => {
-            eprintln!("{e}\nusage: NBT-CarPlay [install|check|logs|reboot|uninstall|ssh-stick|ssh-open|prefetch|cic-stick|cic-remove|cic-result|id6-installer|mgu-first-install|mgu-uninstall|mgu-status|mgu-ssh|evo-ssh|knob-fix|knob-unfix|radxa-sd|radxa-setup|radxa-check] [--host IP] [--port N] [--user U] [--host-key SHA256:...] [--password PW] [--slot a|b] [--force] [--payload DIR] [--gateway IP] [--carplay] [--android-auto] [--wifi SSID] [--file UNLOCK.bin] [--drive E:] [--format] [--cert CERT.pem --key PRIVATE.pem] [--rhd] [--for nbt|evo|entrynav2] [--code CARLINK-CODE] [--yes]");
+            eprintln!("{e}\nusage: NBT-CarPlay [install|check|logs|reboot|uninstall|ssh-stick|ssh-open|prefetch|cic-stick|cic-remove|cic-result|id6-installer|mgu-first-install|mgu-uninstall|mgu-status|mgu-ssh|evo-ssh|knob-fix|knob-unfix|cluster|radxa-sd|radxa-setup|radxa-check] [--host IP] [--port N] [--user U] [--host-key SHA256:...] [--password PW] [--slot a|b] [--force] [--payload DIR] [--gateway IP] [--carplay] [--android-auto] [--wifi SSID] [--file UNLOCK.bin] [--drive E:] [--format] [--cert CERT.pem --key PRIVATE.pem] [--rhd] [--mode auto|6wa|6wb|hud-6wa|f15-hud|off|show] [--for nbt|evo|entrynav2] [--code CARLINK-CODE] [--yes]");
             2
         }
         Ok(o) => {
@@ -2399,6 +2506,23 @@ mod tests {
         assert!(iphone_hint("usb: no CarPlay configuration (multiplexor + NCM) after the request", 0).unwrap().contains("Screen Time"));
         assert!(iphone_hint("Tap Trust on the iPhone", 0).unwrap().contains("Trust"));
         assert!(iphone_hint("Tap Trust on the iPhone\niap2: authentication succeeded", 0).is_none());
+    }
+
+    #[test]
+    fn cluster_choices_map_to_the_package_files() {
+        assert_eq!(cluster_wanted("auto"), Some(&[][..]));
+        assert_eq!(cluster_wanted("f15-hud"), Some(&["cluster-f15-hud"][..]));
+        assert_eq!(cluster_wanted("hud-6wa"), Some(&["hud-6wa"][..]));
+        assert_eq!(cluster_wanted("nonsense"), None);
+        for m in ["6wa", "6wb", "hud-6wa", "f15-hud", "off"] {
+            for f in cluster_wanted(m).unwrap() {
+                assert!(CLUSTER_FILES.contains(f) && safe_path(&format!("{RT_DIR}/{f}")));
+            }
+        }
+        // the boot script's order: off first, then the F15 HUD over hud-6wa
+        assert!(cluster_describe(&["hud-6wa", "cluster-f15-hud"]).starts_with("F15"));
+        assert!(cluster_describe(&["cluster-off", "cluster-6wa"]).starts_with("Off"));
+        assert!(cluster_describe(&[]).starts_with("Automatic"));
     }
 
     #[test]

@@ -85,6 +85,23 @@ controller**: it adds one setting line (`NBT_MOST_MINOR=3`) to the package's sta
 controller log shows exactly this problem, and restarts the head unit. **Undo controller fix** takes the line out again.
 After a CarPlay update, click it again. This fixes the controller; media audio on those head units is not solved yet.
 
+### Cluster & HUD arrows (NBT)
+
+Turn arrows from Apple Maps or Google Maps (not Waze) in the instrument cluster and the head-up display. In the Apps list
+under NBT, the **Cluster & HUD arrows** row: pick your car, click **Apply** (twice: it restarts the head unit).
+
+| Choice | What it does | Option file in `/var/opt/hmi/data/rw/NbtAndroidAutoRT/` |
+|---|---|---|
+| Automatic | The cluster is asked at every start (6WA or 6WB) | none |
+| 6WA cluster / 6WB cluster | Skip the question | `cluster-6wa` / `cluster-6wb` |
+| 6WA + HUD (F10 / F31) | The arrow also in the head-up display (iDrive's HUD navigation on = HUD, off = cluster) | `hud-6wa` |
+| F15 / F11 HUD | That car's HUD layout (early: tried on one F15) | `cluster-f15-hud` |
+| Off | No arrows in the cluster or the HUD | `cluster-off` |
+
+**Show** reads the setting and the cluster log of this start (`/fs/ram3/nbt-cluster.log`) and changes nothing. These are
+the CarPlay package's own options ([docs/CLUSTER-GUIDANCE.md](https://github.com/JayJay3071/nbt-android-auto/blob/main/docs/CLUSTER-GUIDANCE.md)).
+Command line: `NBT-CarPlay cluster --mode auto|6wa|6wb|hud-6wa|f15-hud|off|show`.
+
 ### Side view or top view camera restarts the NBT
 
 Known problem in the NBT CarPlay / Android Auto package, not yet fixed in a release (nbt-android-auto issues
